@@ -47,10 +47,11 @@ jobs:
           cat > $P/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-            <application android:label="Hand Control">
+            <application android:label="Gojo" android:icon="@drawable/ic">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -79,6 +80,9 @@ jobs:
           import android.provider.Settings
           import android.widget.Button
           import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
 
           class MainActivity : Activity() {
             override fun onCreate(b: Bundle?) {
@@ -89,10 +93,55 @@ jobs:
                 setOnClickListener { requestPermissions(arrayOf("android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"), 1) }
               })
               box.addView(Button(this).apply {
-                text = "2) فعّل Hand Control من إمكانية الوصول"
+                text = "2) فعّل Gojo من إمكانية الوصول"
                 setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
               })
-              setContentView(box)
+              val prefs = getSharedPreferences("s", MODE_PRIVATE)
+              for ((key, name) in listOf("speed" to "سرعة الماوس", "pinch" to "سهولة الضغطة", "swipe" to "حساسية السكرول")) {
+                box.addView(TextView(this).apply { text = name; textSize = 18f; setPadding(0, 50, 0, 10) })
+                box.addView(SeekBar(this).apply {
+                  max = 100; progress = prefs.getInt(key, 50)
+                  setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) { prefs.edit().putInt(key, v).apply() }
+                    override fun onStartTrackingTouch(b: SeekBar) {}
+                    override fun onStopTrackingTouch(b: SeekBar) {}
+                  })
+                })
+              }
+              box.addView(Button(this).apply {
+                text = "⛔ إيقاف نهائي"
+                setOnClickListener {
+                  val running = HandService.instance
+                  running?.disableSelf()
+                  Toast.makeText(this@MainActivity, if (running != null) "التطبيق اتقفل خالص" else "هو واقف أصلًا", Toast.LENGTH_SHORT).show()
+                }
+              })
+              box.addView(Button(this).apply {
+                text = "📖 دليل الاستخدام"
+                setOnClickListener {
+                  android.app.AlertDialog.Builder(this@MainActivity).setTitle("دليل الاستخدام").setMessage(listOf(
+                    "امسك الموبايل رأسي، وإيدك على بعد 30 لـ50 سم في إضاءة كويسة.",
+                    "✋ كف مفتوح ثانيتين: تشغيل وإيقاف التحكم",
+                    "☝️ السبابة: تحريك الماوس",
+                    "🤏 لمسة سريعة: ضغطة",
+                    "🤏 لمسة مستمرة وحرّك: مسك وسحب، وافتح صوابعك تسيب",
+                    "✌️ لفوق أو لتحت: سكرول",
+                    "✌️ يمين أو شمال: تقليب",
+                    "👍 👎 ثبّتها: الصوت",
+                    "✊ ثبّتها: تشغيل وإيقاف الفيديو",
+                    "3 صوابع: رجوع",
+                    "تتابع: ثبّت 🤞 وبعدها خلال 3 ثواني:",
+                    "🤞 ثم ✊: قفل الشاشة",
+                    "🤞 ثم ✌️: سكرين شوت",
+                    "🤞 ثم ☝️: الكاميرا",
+                    "🤞 ثم 3 صوابع: الكشاف",
+                    "4 صوابع والإبهام مقفول: الشاشة الرئيسية",
+                    "الدواير خضرا: التحكم شغال. رمادي: واقف.",
+                    "⛔ إيقاف نهائي: بيقفل الخدمة، وتشغلها تاني من زرار 2.",
+                  ).joinToString("\n\n")).setPositiveButton("تمام", null).show()
+                }
+              })
+              setContentView(android.widget.ScrollView(this).apply { addView(box) })
             }
           }
           EOF
@@ -103,6 +152,13 @@ jobs:
           import android.app.*
           import android.content.Context
           import android.graphics.*
+          import android.media.AudioManager
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.provider.MediaStore
           import android.os.SystemClock
           import android.view.*
           import android.view.accessibility.AccessibilityEvent
@@ -119,6 +175,7 @@ jobs:
           import kotlin.math.hypot
 
           class HandService : AccessibilityService(), LifecycleOwner {
+            companion object { var instance: HandService? = null }
             private val registry = LifecycleRegistry(this)
             override val lifecycle: Lifecycle get() = registry
             private val worker = Executors.newSingleThreadExecutor()
@@ -128,11 +185,26 @@ jobs:
             private var palmSince = 0L
             private var palmUsed = false
             private var pinched = false
+            private var dragging = false
+            private var seqUntil = 0L
+            private var torch = false
+            private var pinchAt = 0L
+            private var knobX = 0f
+            private var knobY = 0f
+            private var startX = 0f
+            private var startY = 0f
+            private var lx = 0f
+            private var ly = 0f
             private var lastPoint = 0L
             private var anchorY = -1f
+            private var anchorX = 0f
+            private var lastPose = 0
+            private var poseSince = 0L
+            private var fired = false
             private var lastSwipe = 0L
 
             override fun onServiceConnected() {
+              instance = this
               view = Overlay(this)
               val lp = WindowManager.LayoutParams(-1, -1,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -143,8 +215,8 @@ jobs:
               (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(view, lp)
               try {
                 getSystemService(NotificationManager::class.java).createNotificationChannel(
-                  NotificationChannel("h", "Hand Control", NotificationManager.IMPORTANCE_LOW))
-                startForeground(1, Notification.Builder(this, "h").setContentTitle("Hand Control شغال")
+                  NotificationChannel("h", "Gojo", NotificationManager.IMPORTANCE_LOW))
+                startForeground(1, Notification.Builder(this, "h").setContentTitle("Gojo شغال")
                   .setSmallIcon(android.R.drawable.ic_menu_camera).build())
                 startCamera()
               } catch (e: Exception) { toast("خطأ: ${e.message}") }
@@ -179,19 +251,25 @@ jobs:
             private fun handle(h: List<NormalizedLandmark>?) {
               view.hand = h
               view.invalidate()
-              if (h == null) { palmSince = 0; anchorY = -1f; pinched = false; return }
+              if (h == null) { palmSince = 0; anchorY = -1f; pinched = false; lastPose = 0; return }
               fun d(a: Int, b: Int) = hypot((h[a].x() - h[b].x()) * 0.75f, h[a].y() - h[b].y())
               fun up(tip: Int) = d(0, tip) > d(0, tip - 2) * 1.15f
               val index = up(8); val middle = up(12); val ring = up(16); val pinky = up(20)
               val size = d(0, 9)
               val now = SystemClock.uptimeMillis()
+            val prefs = getSharedPreferences("s", MODE_PRIVATE)
+            val range = 0.9f - prefs.getInt("speed", 50) * 0.006f
+            val press = 0.15f + prefs.getInt("pinch", 50) * 0.003f
+            val move = 0.2f - prefs.getInt("swipe", 50) * 0.0016f
 
               // كف مفتوح ثانيتين: تشغيل / إيقاف
               if (index && middle && ring && pinky && d(4, 17) > d(3, 17)) {
                 if (palmSince == 0L) palmSince = now
+              pinched = false
+              lastPose = 0
                 if (!palmUsed && now - palmSince > 2000) {
                   active = !active; palmUsed = true; view.on = active
-                  toast(if (active) "التحكم شغال" else "التحكم واقف")
+                  feedback(if (active) "✋ التحكم شغال" else "✋ التحكم واقف")
                 }
                 anchorY = -1f
                 return
@@ -199,72 +277,122 @@ jobs:
               palmSince = 0; palmUsed = false
               if (!active) return
 
-              // صباعين: سكرول
-              if (index && middle && !ring && !pinky) {
-                val y = h[8].y()
-                if (anchorY < 0 || now - lastSwipe < 1000) anchorY = y
-                else if (Math.abs(y - anchorY) > 0.12f) {
-                  val w = view.width.toFloat(); val s = view.height.toFloat()
-                  val goingUp = y < anchorY
-                  stroke(w / 2, s * if (goingUp) 0.75f else 0.3f, w / 2, s * if (goingUp) 0.3f else 0.75f, 250)
-                  lastSwipe = now; anchorY = y
-                }
+              // تتابع: 🤞 وبعدها حركة الأمر
+            val crossed = index && middle && !ring && !pinky && (h[8].x() - h[12].x()) * (h[5].x() - h[9].x()) < 0
+            if (!pinched && (crossed || now < seqUntil)) {
+              anchorY = -1f
+              val inSeq = now < seqUntil
+              val sign = when {
+                crossed -> 10
+                !inSeq -> 0
+                !index && !middle && !ring && !pinky && d(4, 9) < size * 0.7f -> 11
+                index && middle && !ring && !pinky -> 12
+                index && !middle && !ring && !pinky -> 13
+                index && middle && ring && !pinky -> 14
+                else -> 0
+              }
+              if (sign != lastPose) { lastPose = sign; poseSince = now }
+              else if (sign != 0 && now - poseSince > 700) {
+                if (sign == 10) {
+                  if (!inSeq) feedback("🤞 ← ؟")
+                  seqUntil = now + 3000
+                } else { seqUntil = 0; run(sign) }
+              }
+              return
+            }
+
+            // لمس الإبهام بالسبابة: لمسة سريعة = ضغطة، ولمسة مستمرة = مسك وسحب
+            val gap = d(4, 8) / size
+            if (!pinched && !dragging && gap < press && d(0, 8) > size && now - lastPoint < 600) {
+              pinched = true; pinchAt = now
+              knobX = h[5].x(); knobY = h[5].y(); startX = view.cx; startY = view.cy
+            }
+            if (pinched) {
+              anchorY = -1f; lastPose = 0; lastPoint = now
+              if (gap > press + 0.2f) {
+                pinched = false
+                if (!dragging) { stroke(view.cx, view.cy, view.cx, view.cy, 60); feedback("🤏 ضغطة") }
                 return
               }
-              anchorY = -1f
-
-              // لمس الإبهام بالسبابة: ضغطة
-              val gap = d(4, 8) / size
-              if (!pinched && gap < 0.3f && d(0, 8) > size && now - lastPoint < 600) {
-                pinched = true
-                stroke(view.cx, view.cy, view.cx, view.cy, 60)
-              } else if (gap > 0.5f) pinched = false
-
-              // السبابة: ماوس
-              if (index && !middle && !pinched && gap > 0.5f) {
-                lastPoint = now
-                val x = ((h[8].x() - 0.2f) / 0.6f).coerceIn(0f, 1f) * (view.width - 1)
-                val y = ((h[8].y() - 0.2f) / 0.5f).coerceIn(0f, 1f) * (view.height - 1)
-                view.cx += (x - view.cx) * 0.35f
-                view.cy += (y - view.cy) * 0.35f
+              if (!dragging && now - pinchAt > 450) {
+                dragging = true; lx = view.cx; ly = view.cy
+                feedback("🤏 ماسك")
+                dragStep(null)
               }
+              if (dragging) {
+                val x = (startX + (h[5].x() - knobX) / range * view.width).coerceIn(0f, view.width - 1f)
+                val y = (startY + (h[5].y() - knobY) / (range * 0.83f) * view.height).coerceIn(0f, view.height - 1f)
+                glide(x, y)
+              }
+              return
             }
 
-            private fun stroke(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
-              val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
-              dispatchGesture(GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
+            // صباعين: سكرول فوق/تحت ويمين/شمال
+            if (index && middle && !ring && !pinky) {
+              lastPose = 0
+              val x = h[8].x(); val y = h[8].y()
+              if (anchorY < 0 || now - lastSwipe < 1000) { anchorX = x; anchorY = y; return }
+              val dx = (x - anchorX) * 0.75f; val dy = y - anchorY
+              if (maxOf(Math.abs(dx), Math.abs(dy)) > move) {
+                val w = view.width.toFloat(); val s = view.height.toFloat()
+                if (Math.abs(dy) > Math.abs(dx))
+                  stroke(w / 2, s * if (dy < 0) 0.75f else 0.3f, w / 2, s * if (dy < 0) 0.3f else 0.75f, 250)
+                else
+                  stroke(w * if (dx < 0) 0.85f else 0.15f, s / 2, w * if (dx < 0) 0.15f else 0.85f, s / 2, 250)
+                lastSwipe = now
+                feedback("✌️ سكرول")
+              }
+              return
             }
-            private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
-            override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
-            override fun onInterrupt() {}
-            override fun onDestroy() {
-              registry.currentState = Lifecycle.State.DESTROYED
-              worker.execute { tracker?.close(); tracker = null }
-              worker.shutdown()
-              (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
-              super.onDestroy()
+            anchorY = -1f
+
+            // حركات الثبات: صوت، تشغيل، رجوع، الرئيسية
+            val none = !index && !middle && !ring && !pinky
+            val rise = h[2].y() - h[4].y()
+            val thumbAway = d(4, 9) > size * 0.7f
+            val pose = when {
+              none && thumbAway && rise > size * 0.6f -> 1
+              none && thumbAway && rise < -size * 0.6f -> 2
+              none && !thumbAway -> 3
+              index && middle && ring && !pinky -> 4
+              index && middle && ring && pinky -> 5
+              else -> 0
+            }
+            if (pose != lastPose) { lastPose = pose; poseSince = now; fired = false }
+            if (pose != 0) {
+              if (!fired && now - poseSince > 700) {
+                val audio = getSystemService(AudioManager::class.java)
+                when (pose) {
+                  1, 2 -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    if (pose == 1) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                  3 -> for (a in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    audio.dispatchMediaKeyEvent(KeyEvent(a, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                  4 -> performGlobalAction(GLOBAL_ACTION_BACK)
+                  5 -> performGlobalAction(GLOBAL_ACTION_HOME)
+                }
+                feedback(listOf("👍", "👎", "✊", "3️⃣ رجوع", "4️⃣ الرئيسية")[pose - 1])
+                if (pose <= 2) poseSince = now else fired = true
+              }
+              return
+            }
+
+
+            // السبابة: ماوس
+              if (index && !middle && !pinched && gap > press + 0.2f) {
+                lastPoint = now
+                val x = ((h[8].x() - 0.5f) / range + 0.5f).coerceIn(0f, 1f) * (view.width - 1)
+                val y = ((h[8].y() - 0.45f) / (range * 0.83f) + 0.5f).coerceIn(0f, 1f) * (view.height - 1)
+                glide(x, y)
             }
           }
 
-          class Overlay(c: Context) : View(c) {
-            var hand: List<NormalizedLandmark>? = null
-            var on = false
-            var cx = 500f
-            var cy = 1000f
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            override fun onDraw(c: Canvas) {
-              val w = width * 0.3f; val h = w * 4 / 3; val left = width - w
-              paint.color = if (on) Color.GREEN else Color.GRAY
-              hand?.forEach { c.drawCircle(left + it.x() * w, 100 + it.y() * h, 9f, paint) }
-              c.drawCircle(40f, 120f, 14f, paint)
-              if (on) { paint.color = 0xCCFF3355.toInt(); c.drawCircle(cx, cy, 24f, paint) }
-            }
+          private fun feedback(t: String) {
+            view.msg = t; view.msgUntil = SystemClock.uptimeMillis() + 1800
+            getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
           }
-          EOF
-      - name: Build
-        run: gradle assembleDebug --no-daemon
-      - name: Publish APK
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "v$GITHUB_RUN_NUMBER" app/build/outputs/apk/debug/app-debug.apk --repo "$GITHUB_REPOSITORY" --title "HandControl $GITHUB_RUN_NUMBER"
+
+          private fun run(sign: Int) {
+            try {
+              when (sign) {
+                11 -> { feedback("🤞 ← ✊ ✅ قفل الشاشة"); active = false; view.on = false; performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) }
+               
