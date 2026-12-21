@@ -151,6 +151,8 @@ jobs:
           import android.accessibilityservice.GestureDescription
           import android.app.*
           import android.content.Context
+          import android.content.BroadcastReceiver
+          import android.content.IntentFilter
           import android.graphics.*
           import android.media.AudioManager
           import android.content.Intent
@@ -181,13 +183,21 @@ jobs:
             private val worker = Executors.newSingleThreadExecutor()
             private var tracker: HandLandmarker? = null
             private lateinit var view: Overlay
-            private var active = false
+            @Volatile private var active = false
             private var palmSince = 0L
             private var palmUsed = false
             private var pinched = false
             private var dragging = false
             private var seqUntil = 0L
             private var torch = false
+            @Volatile private var lastSeen = 0L
+            private var lastFrame = 0L
+            private val screen = object : BroadcastReceiver() {
+              override fun onReceive(c: Context?, i: Intent?) {
+                pinched = false; palmSince = 0; seqUntil = 0
+                registry.currentState = if (i?.action == Intent.ACTION_SCREEN_OFF) Lifecycle.State.CREATED else Lifecycle.State.RESUMED
+              }
+            }
             private var pinchAt = 0L
             private var knobX = 0f
             private var knobY = 0f
@@ -219,6 +229,7 @@ jobs:
                 startForeground(1, Notification.Builder(this, "h").setContentTitle("Gojo شغال")
                   .setSmallIcon(android.R.drawable.ic_menu_camera).build())
                 startCamera()
+                registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
               } catch (e: Exception) { toast("خطأ: ${e.message}") }
             }
 
@@ -237,6 +248,11 @@ jobs:
                   .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                   .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                 analysis.setAnalyzer(worker) { img ->
+                // توفير البطارية: سريع وقت الاستخدام بس
+                val now = SystemClock.uptimeMillis()
+                val wait = if (active && now - lastSeen < 3000) 60 else 250
+                if (now - lastFrame < wait) { img.close(); return@setAnalyzer }
+                lastFrame = now
                   val m = Matrix().apply { postRotate(img.imageInfo.rotationDegrees.toFloat()); postScale(-1f, 1f) }
                   val raw = img.toBitmap()
                   val bmp = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
@@ -250,6 +266,7 @@ jobs:
 
             private fun handle(h: List<NormalizedLandmark>?) {
               view.hand = h
+            if (h != null) lastSeen = SystemClock.uptimeMillis()
               view.invalidate()
               if (h == null) { palmSince = 0; anchorY = -1f; pinched = false; lastPose = 0; return }
               fun d(a: Int, b: Int) = hypot((h[a].x() - h[b].x()) * 0.75f, h[a].y() - h[b].y())
@@ -395,4 +412,195 @@ jobs:
             try {
               when (sign) {
                 11 -> { feedback("🤞 ← ✊ ✅ قفل الشاشة"); active = false; view.on = false; performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) }
-               
+                12 -> {
+                  feedback("")
+                  view.postDelayed({ performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) }, 300)
+                }
+                13 -> {
+                  feedback("🤞 ← ☝️ ✅ الكاميرا")
+                  startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+                14 -> {
+                  val cm = getSystemService(CameraManager::class.java)
+                  val back = cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+                  cm.setTorchMode(back, !torch); torch = !torch
+                  feedback("🤞 ← 3 ✅ الكشاف")
+                }
+              }
+            } catch (e: Exception) { toast("خطأ: ${e.message}") }
+          }
+
+
+          private fun glide(x: Float, y: Float) {
+            val k = (hypot(x - view.cx, y - view.cy) / 250f).coerceIn(0.12f, 0.8f)
+            view.cx += (x - view.cx) * k
+            view.cy += (y - view.cy) * k
+          }
+
+          private fun dragStep(prev: GestureDescription.StrokeDescription?) {
+            val more = prev == null || pinched
+            val p = Path().apply { moveTo(lx, ly); if (view.cx != lx || view.cy != ly) lineTo(view.cx, view.cy) }
+            lx = view.cx; ly = view.cy
+            val st = prev?.continueStroke(p, 0, 40, more) ?: GestureDescription.StrokeDescription(p, 0, 600, true)
+            val sent = dispatchGesture(GestureDescription.Builder().addStroke(st).build(), object : GestureResultCallback() {
+              override fun onCompleted(g: GestureDescription?) { if (more) dragStep(st) else dragging = false }
+              override fun onCancelled(g: GestureDescription?) { dragging = false; pinched = false }
+            }, null)
+            if (!sent) dragging = false
+          }
+
+
+          private fun stroke(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+              val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+              dispatchGesture(GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
+            }
+            private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+            override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+            override fun onInterrupt() {}
+            override fun onDestroy() {
+              instance = null
+            try { unregisterReceiver(screen) } catch (e: Exception) {}
+              registry.currentState = Lifecycle.State.DESTROYED
+              worker.execute { tracker?.close(); tracker = null }
+              worker.shutdown()
+              (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
+              super.onDestroy()
+            }
+          }
+
+          class Overlay(c: Context) : View(c) {
+            var hand: List<NormalizedLandmark>? = null
+            var on = false
+            var msg = ""
+            var msgUntil = 0L
+            var cx = 500f
+            var cy = 1000f
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            override fun onDraw(c: Canvas) {
+              val w = width * 0.3f; val h = w * 4 / 3; val left = width - w
+              paint.color = if (on) Color.GREEN else Color.GRAY
+              hand?.let { p ->
+                paint.strokeWidth = 5f
+                for (f in listOf("0 1 2 3 4", "0 5 6 7 8", "9 10 11 12", "13 14 15 16", "0 17 18 19 20", "5 9 13 17"))
+                  f.split(" ").map { p[it.toInt()] }.zipWithNext { a, b ->
+                    c.drawLine(left + a.x() * w, 100 + a.y() * h, left + b.x() * w, 100 + b.y() * h, paint)
+                  }
+                p.forEach { c.drawCircle(left + it.x() * w, 100 + it.y() * h, 9f, paint) }
+              }
+              if (msg.isNotEmpty() && SystemClock.uptimeMillis() < msgUntil) {
+                paint.textSize = 54f; paint.textAlign = Paint.Align.CENTER; paint.color = Color.WHITE
+                paint.setShadowLayer(8f, 0f, 0f, Color.BLACK)
+                c.drawText(msg, width / 2f, 80f + h + 120f, paint)
+                paint.clearShadowLayer()
+                paint.color = if (on) Color.GREEN else Color.GRAY
+              }
+              c.drawCircle(40f, 120f, 14f, paint)
+              if (on) { paint.color = 0xCCFF3355.toInt(); c.drawCircle(cx, cy, 24f, paint) }
+            }
+          }
+          EOF
+      - name: Icon
+        run: |
+          mkdir -p app/src/main/res/drawable-nodpi
+          base64 -d > app/src/main/res/drawable-nodpi/ic.jpg <<'EOF'
+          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
+          EOF
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: debug-key }
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" app/build/outputs/apk/debug/app-debug.apk --repo "$GITHUB_REPOSITORY" --title "HandControl $GITHUB_RUN_NUMBER"
