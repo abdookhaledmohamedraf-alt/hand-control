@@ -1,0 +1,270 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write project
+        run: |
+          P=app/src/main
+          mkdir -p $P/java/com/hand/control $P/res/xml $P/assets
+          curl -fL -o $P/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.hand.control'
+            compileSdk 34
+            defaultConfig { applicationId 'com.hand.control'; minSdk 30; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+            implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+            implementation 'androidx.camera:camera-camera2:1.3.4'
+            implementation 'androidx.camera:camera-lifecycle:1.3.4'
+            implementation 'androidx.lifecycle:lifecycle-runtime:2.8.4'
+          }
+          EOF
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="Hand Control">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".HandService" android:exported="true"
+                  android:foregroundServiceType="camera"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > $P/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"/>
+          EOF
+          cat > $P/java/com/hand/control/MainActivity.kt <<'EOF'
+          package com.hand.control
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class MainActivity : Activity() {
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(60, 200, 60, 60) }
+              box.addView(Button(this).apply {
+                text = "1) اسمح بالكاميرا"
+                setOnClickListener { requestPermissions(arrayOf("android.permission.CAMERA", "android.permission.POST_NOTIFICATIONS"), 1) }
+              })
+              box.addView(Button(this).apply {
+                text = "2) فعّل Hand Control من إمكانية الوصول"
+                setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+              })
+              setContentView(box)
+            }
+          }
+          EOF
+          cat > $P/java/com/hand/control/HandService.kt <<'EOF'
+          package com.hand.control
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.app.*
+          import android.content.Context
+          import android.graphics.*
+          import android.os.SystemClock
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Toast
+          import androidx.camera.core.*
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.lifecycle.*
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+          import java.util.concurrent.Executors
+          import kotlin.math.hypot
+
+          class HandService : AccessibilityService(), LifecycleOwner {
+            private val registry = LifecycleRegistry(this)
+            override val lifecycle: Lifecycle get() = registry
+            private val worker = Executors.newSingleThreadExecutor()
+            private var tracker: HandLandmarker? = null
+            private lateinit var view: Overlay
+            private var active = false
+            private var palmSince = 0L
+            private var palmUsed = false
+            private var pinched = false
+            private var lastPoint = 0L
+            private var anchorY = -1f
+            private var lastSwipe = 0L
+
+            override fun onServiceConnected() {
+              view = Overlay(this)
+              val lp = WindowManager.LayoutParams(-1, -1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                  WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT)
+              lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+              (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(view, lp)
+              try {
+                getSystemService(NotificationManager::class.java).createNotificationChannel(
+                  NotificationChannel("h", "Hand Control", NotificationManager.IMPORTANCE_LOW))
+                startForeground(1, Notification.Builder(this, "h").setContentTitle("Hand Control شغال")
+                  .setSmallIcon(android.R.drawable.ic_menu_camera).build())
+                startCamera()
+              } catch (e: Exception) { toast("خطأ: ${e.message}") }
+            }
+
+            private fun startCamera() {
+              tracker = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+                .setRunningMode(RunningMode.LIVE_STREAM).setNumHands(1)
+                .setResultListener { r, _ ->
+                  val hand = r.landmarks().firstOrNull()
+                  view.post { handle(hand) }
+                }.build())
+              registry.currentState = Lifecycle.State.RESUMED
+              val future = ProcessCameraProvider.getInstance(this)
+              future.addListener({
+                val analysis = ImageAnalysis.Builder()
+                  .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                  .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                analysis.setAnalyzer(worker) { img ->
+                  val m = Matrix().apply { postRotate(img.imageInfo.rotationDegrees.toFloat()); postScale(-1f, 1f) }
+                  val raw = img.toBitmap()
+                  val bmp = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                  img.close()
+                  tracker?.detectAsync(BitmapImageBuilder(bmp).build(), SystemClock.uptimeMillis())
+                }
+                try { future.get().bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis) }
+                catch (e: Exception) { toast("الكاميرا: ${e.message}") }
+              }, mainExecutor)
+            }
+
+            private fun handle(h: List<NormalizedLandmark>?) {
+              view.hand = h
+              view.invalidate()
+              if (h == null) { palmSince = 0; anchorY = -1f; pinched = false; return }
+              fun d(a: Int, b: Int) = hypot((h[a].x() - h[b].x()) * 0.75f, h[a].y() - h[b].y())
+              fun up(tip: Int) = d(0, tip) > d(0, tip - 2) * 1.15f
+              val index = up(8); val middle = up(12); val ring = up(16); val pinky = up(20)
+              val size = d(0, 9)
+              val now = SystemClock.uptimeMillis()
+
+              // كف مفتوح ثانيتين: تشغيل / إيقاف
+              if (index && middle && ring && pinky && d(4, 17) > d(3, 17)) {
+                if (palmSince == 0L) palmSince = now
+                if (!palmUsed && now - palmSince > 2000) {
+                  active = !active; palmUsed = true; view.on = active
+                  toast(if (active) "التحكم شغال" else "التحكم واقف")
+                }
+                anchorY = -1f
+                return
+              }
+              palmSince = 0; palmUsed = false
+              if (!active) return
+
+              // صباعين: سكرول
+              if (index && middle && !ring && !pinky) {
+                val y = h[8].y()
+                if (anchorY < 0 || now - lastSwipe < 1000) anchorY = y
+                else if (Math.abs(y - anchorY) > 0.12f) {
+                  val w = view.width.toFloat(); val s = view.height.toFloat()
+                  val goingUp = y < anchorY
+                  stroke(w / 2, s * if (goingUp) 0.75f else 0.3f, w / 2, s * if (goingUp) 0.3f else 0.75f, 250)
+                  lastSwipe = now; anchorY = y
+                }
+                return
+              }
+              anchorY = -1f
+
+              // لمس الإبهام بالسبابة: ضغطة
+              val gap = d(4, 8) / size
+              if (!pinched && gap < 0.3f && d(0, 8) > size && now - lastPoint < 600) {
+                pinched = true
+                stroke(view.cx, view.cy, view.cx, view.cy, 60)
+              } else if (gap > 0.5f) pinched = false
+
+              // السبابة: ماوس
+              if (index && !middle && !pinched && gap > 0.5f) {
+                lastPoint = now
+                val x = ((h[8].x() - 0.2f) / 0.6f).coerceIn(0f, 1f) * (view.width - 1)
+                val y = ((h[8].y() - 0.2f) / 0.5f).coerceIn(0f, 1f) * (view.height - 1)
+                view.cx += (x - view.cx) * 0.35f
+                view.cy += (y - view.cy) * 0.35f
+              }
+            }
+
+            private fun stroke(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+              val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+              dispatchGesture(GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
+            }
+            private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+            override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+            override fun onInterrupt() {}
+            override fun onDestroy() {
+              registry.currentState = Lifecycle.State.DESTROYED
+              worker.execute { tracker?.close(); tracker = null }
+              worker.shutdown()
+              (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
+              super.onDestroy()
+            }
+          }
+
+          class Overlay(c: Context) : View(c) {
+            var hand: List<NormalizedLandmark>? = null
+            var on = false
+            var cx = 500f
+            var cy = 1000f
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            override fun onDraw(c: Canvas) {
+              val w = width * 0.3f; val h = w * 4 / 3; val left = width - w
+              paint.color = if (on) Color.GREEN else Color.GRAY
+              hand?.forEach { c.drawCircle(left + it.x() * w, 100 + it.y() * h, 9f, paint) }
+              c.drawCircle(40f, 120f, 14f, paint)
+              if (on) { paint.color = 0xCCFF3355.toInt(); c.drawCircle(cx, cy, 24f, paint) }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" app/build/outputs/apk/debug/app-debug.apk --repo "$GITHUB_REPOSITORY" --title "HandControl $GITHUB_RUN_NUMBER"
